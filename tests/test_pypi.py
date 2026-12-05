@@ -1775,3 +1775,101 @@ def test_a_pre_release_with_a_file_here_counts_as_a_fallback(fake_pypi, capsys, 
     main(["prefall>=1", "-p", "3.13", "-t", "macos-arm64", "--json"])
     (row,) = json.loads(capsys.readouterr().out)["packages"]
     assert row["results"]["macos-arm64"] == "unknown"
+
+
+def test_bare_name_api_and_cli_report_same_range_fallback(fake_pypi, capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "apifallback",
+        {
+            "1.0": ["apifallback-1.0-cp313-cp313-macosx_11_0_arm64.whl"],
+            "2.0": ["apifallback-2.0-cp313-cp313-manylinux_2_17_x86_64.whl"],
+        },
+    )
+    targets = wheelgap.make_targets(python="3.13", platforms=["macos-arm64", "linux-x86_64", "win-amd64"])
+    result = wheelgap.check_package("apifallback", targets=targets)
+    main(["apifallback", "-p", "3.13", "-t", "macos-arm64,linux-x86_64,win-amd64", "--json", "--explain"])
+    (row,) = json.loads(capsys.readouterr().out)["packages"]
+    assert row["results"] == {"macos-arm64": "unknown", "linux-x86_64": "wheel", "win-amd64": "missing"}
+    assert result.statuses == {target: Status(row["results"][target.platform]) for target in targets}
+    assert result.unknown_reasons[targets[0]] == row["unknown_reasons"]["macos-arm64"]
+    pinned = wheelgap.check_package("apifallback", "2.0", targets=targets)
+    assert pinned.statuses[targets[0]] is Status.MISSING
+    assert not pinned.unknown_reasons
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_marker_group_checks_fallback_against_intersected_ranges(
+    fake_pypi, fake_simple, capsys, tmp_path, monkeypatch, simple
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "markfallback",
+        {
+            "1.0": [
+                "markfallback-1.0-cp313-cp313-macosx_11_0_arm64.whl",
+                "markfallback-1.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+            ],
+            "2.0": ["markfallback-2.0-cp313-cp313-win_amd64.whl"],
+        },
+    )
+    (tmp_path / "requirements.txt").write_text(
+        'markfallback>=1\nmarkfallback>=2; sys_platform == "darwin"\n', encoding="utf-8"
+    )
+    index = ["--index-url", "https://private.example/simple"] if simple else []
+    main(["requirements.txt", "-p", "3.13", "-t", "macos-arm64,linux-x86_64,win-amd64", "--json", *index])
+    (row,) = json.loads(capsys.readouterr().out)["packages"]
+    assert row["version"] == "2.0"
+    assert row["results"] == {"macos-arm64": "missing", "linux-x86_64": "unknown", "win-amd64": "wheel"}
+
+
+@pytest.mark.parametrize("simple", [False, True])
+@pytest.mark.parametrize("allow_older", [False, True])
+def test_hashed_range_only_falls_back_to_a_listed_hash(
+    fake_pypi, fake_simple, capsys, tmp_path, monkeypatch, simple, allow_older
+):
+    monkeypatch.chdir(tmp_path)
+    older, newest = "a" * 64, "b" * 64
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "hashfallback",
+        {
+            "1.0": [
+                {"filename": "hashfallback-1.0-cp313-cp313-macosx_11_0_arm64.whl", "digests": {"sha256": older}},
+                {"filename": "hashfallback-1.0-cp313-cp313-win_amd64.whl", "digests": {"sha256": "c" * 64}},
+            ],
+            "2.0": [
+                {"filename": "hashfallback-2.0-cp313-cp313-manylinux_2_17_x86_64.whl", "digests": {"sha256": newest}}
+            ],
+        },
+    )
+    hashes = f"--hash=sha256:{newest}" + (f" --hash=sha256:{older}" if allow_older else "")
+    (tmp_path / "requirements.txt").write_text(f"hashfallback>=1 {hashes}\n", encoding="utf-8")
+    index = ["--index-url", "https://private.example/simple"] if simple else []
+    main(["requirements.txt", "-p", "3.13", "-t", "macos-arm64,linux-x86_64,win-amd64", "--json", *index])
+    (row,) = json.loads(capsys.readouterr().out)["packages"]
+    assert row["version"] == "2.0"
+    assert row["results"] == {
+        "macos-arm64": "unknown" if allow_older else "missing",
+        "linux-x86_64": "wheel",
+        "win-amd64": "missing",
+    }
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_shared_range_row_uses_fallback_for_each_python(fake_pypi, fake_simple, capsys, tmp_path, monkeypatch, simple):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "pyfallback",
+        {
+            "1.0": [{"filename": "pyfallback-1.0-py3-none-any.whl", "requires_python": ">=3.13"}],
+            "2.0": ["pyfallback-2.0-py3-none-win_amd64.whl"],
+        },
+    )
+    index = ["--index-url", "https://private.example/simple"] if simple else []
+    main(["pyfallback>=1", "-p", "3.12,3.13", "-t", "linux-x86_64", "--json", *index])
+    (row,) = json.loads(capsys.readouterr().out)["packages"]
+    assert row["results"] == {"3.12 linux-x86_64": "missing", "3.13 linux-x86_64": "unknown"}

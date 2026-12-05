@@ -33,6 +33,7 @@ from .check import (
     explain,
     explain_lines,
     narrow_to_lock_environments,
+    range_fallback_reason,
     status_for,
     wheel_tags,
 )
@@ -363,19 +364,20 @@ def check_packages(
     source = Source("api", pkgs, pypi_only=True)
     fill_all(pkgs, workers=workers, pythons=pythons)
     issues = explain_issues_urls(pkgs, [source])
-    return [
-        _result(
-            p,
-            {
-                t: status_for(None if resolved.error else resolved.files, t, yanked=resolved.yanked)
-                for t in targets
-                for resolved in [p.resolutions.get(f"{t.major}.{t.minor}", p)]
-            },
-            pyodide_locks,
-            issues_url=issues.get(id(p)),
+    results = []
+    for pkg in pkgs:
+        statuses, unknown_reasons = {}, {}
+        for target in targets:
+            resolved = pkg.resolutions.get(f"{target.major}.{target.minor}", pkg)
+            status = status_for(None if resolved.error else resolved.files, target, yanked=resolved.yanked)
+            if status is Status.MISSING and (reason := range_fallback_reason(pkg, resolved, target)):
+                status = Status.UNKNOWN
+                unknown_reasons[target] = reason
+            statuses[target] = status
+        results.append(
+            _result(pkg, statuses, pyodide_locks, issues_url=issues.get(id(pkg)), unknown_reasons=unknown_reasons)
         )
-        for p in pkgs
-    ]
+    return results
 
 
 @overload
