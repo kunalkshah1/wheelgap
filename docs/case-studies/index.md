@@ -7,10 +7,8 @@ when the check ran; new uploads and lockfile updates can change them.
 
 ## Summary
 
-The twenty-three studies below were scanned between 15 and 28 November 2026. Each result is for the pinned commit its
-page names and for wheelgap 0.13.0, except the mitmproxy study, which used wheelgap 0.10.0, and the dlt, Home Assistant
-Core, LangGraph, LangChain Core and OnlineJudge studies, which used wheelgap 0.14.0. A project, or a package it
-depends on, may have changed since.
+The studies below were scanned between 15 November and 6 December 2026. Each page records the commit and
+wheelgap version it used. A project, or a package it depends on, may have changed since.
 
 | Project | What was checked | Result | Gaps and fixes |
 | --- | --- | --- | --- |
@@ -37,6 +35,7 @@ depends on, may have changed since.
 | [LangGraph](langgraph.md) | Python 3.10 to 3.14; Linux; `libs/langgraph` with the `test` group (103 packages) | 1 source build | forbiddenfruit 0.1.4 has no wheel; it's reached only on Python 3.11 to 3.13, through langgraph-cli and blockbuster. 0.1.5 ships a `py3-none-any` wheel |
 | [LangChain Core](langchain.md) | Python 3.11 to 3.14; Linux; `libs/core` with the project dependencies, the `dev` group and the `test` group (146 packages) | 1 source build | forbiddenfruit 0.1.4 has no wheel; 0.1.5 ships a `py3-none-any` wheel |
 | [OnlineJudge](onlinejudge.md) | Python 3.12; Alpine x86_64 and ARM64; backend requirements (22 direct pins) | 4 source builds on both targets | coverage 7.2.7 ships the missing wheels. Envelopes, flake8-quotes and psycopg2 have no newer release with wheels for either target |
+| [OpenAI Python SDK](openai-python.md) | Python 3.14 and 3.15; Linux x86_64 (glibc 2.39); all extras and default groups (73 packages) | all wheels on 3.14; 3 source builds on 3.15 | cffi 2.0.0, NumPy 2.4.6 and pandas 2.3.3 have no 3.15 wheel. cffi 2.1.0, NumPy 2.5.2 and pandas 3.0.6 each have one |
 
 Unless a row says otherwise, Linux is `linux-x86_64` with a glibc 2.36 floor, Windows is `win-amd64`, and macOS is
 `macos-arm64` with a macOS 14.0 floor. A source build means the pinned version has an sdist but no wheel that fits the
@@ -98,3 +97,4 @@ These packages are a gap in more than one study:
 - [LangGraph: test dependencies on Python 3.10–3.14](langgraph.md)
 - [LangChain Core: one test-dependency gap, fixed one release up](langchain.md)
 - [OnlineJudge: four source builds on Python 3.12 Alpine](onlinejudge.md)
+- [OpenAI Python SDK: three optional dependency pins on Python 3.15](openai-python.md)
