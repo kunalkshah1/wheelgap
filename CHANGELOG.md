@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Apply the older-release fallback rule to the Python API's bare-name checks, to the intersection of requirements whose markers hold on a target, and to hash-constrained pip ranges with a listed hash for an older release.
+- Apply the older-release fallback rule to the Python API's bare-name checks, to the intersection of requirements whose markers hold on a target, and to hash-constrained pip ranges with a listed hash for an older release. (#946, thanks [@kunalkshah1](https://github.com/kunalkshah1))
 
 ## 0.18.0 (2026-12-04)
 
