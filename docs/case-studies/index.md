@@ -64,8 +64,11 @@ These packages are a gap in more than one study:
   scan of pydantic.
 - **cryptography 50.0.2** has no macOS Intel wheel (mitmproxy) and no Windows on ARM wheel (HERD), and no newer
   release has either. Two studies.
-- **cffi 2.0.0** has no CPython 3.15 wheel; 2.1.0 does. Two studies: the MCP Python SDK, where it is a runtime
-  dependency through `pyjwt[crypto]` and cryptography, and the whole-lockfile scan of PDM.
+- **cffi 2.0.0** has no CPython 3.15 wheel; 2.1.0 does. Three studies: the MCP Python SDK, where it is a runtime
+  dependency through `pyjwt[crypto]` and cryptography, the OpenAI Python SDK (through `sounddevice` in the
+  `voice_helpers` extra) and the whole-lockfile scan of PDM.
+- **pandas 2.3.3** has no CPython 3.15 wheel; 3.0.6 does, a major-version upgrade. Two studies: Pydantic AI and the
+  OpenAI Python SDK (the `datalib` extra).
 - **jiter 0.16.0** has wheels up to CPython 3.14 only; 0.17.0 has 3.15 wheels. Two studies: FastMCP and the MCP
   Python SDK (the opt-in `translate` group).
 - **forbiddenfruit 0.1.4** publishes only an sdist; 0.1.5, uploaded on 25 November 2026, has a `py3-none-any` wheel.

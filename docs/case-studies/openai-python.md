@@ -90,4 +90,5 @@ uvx --from pip==26.3 pip --isolated install --dry-run --ignore-installed \
 Repeat for the other pins and suggested versions. For 3.14, use `--python-version 3.14 --abi cp314`.
 The newer releases are candidates to try in a future lock update. These checks establish wheel availability for
 each release in isolation. A joint update still needs to satisfy the SDK's constraints and uv's release-age
-policy, followed by the SDK's own compatibility tests.
+policy, followed by the SDK's own compatibility tests. pandas 3.0.6 is a major-version upgrade, and NumPy 2.5.2
+needs Python 3.12 or later (pandas 3.0.6 needs 3.11), while the SDK supports Python 3.10 or later.
