@@ -488,7 +488,7 @@ def _simple_files(name):
             item = {
                 "filename": entry["filename"],
                 "url": f"https://files.example/{entry['filename']}",
-                "hashes": {},
+                "hashes": entry.get("digests", {}),
             }
             if entry.get("yanked"):
                 item["yanked"] = True  # PEP 592: a bool or a reason string

@@ -134,6 +134,7 @@ nav:
           - dlt: case-studies/dlt.md
           - Home Assistant Core: case-studies/home-assistant.md
           - OnlineJudge: case-studies/onlinejudge.md
+          - OpenAI Python SDK: case-studies/openai-python.md
   - Reports:
       - Python 3.15 readiness (Nov 2026): reports/python-3-15.md
   - Integrations:

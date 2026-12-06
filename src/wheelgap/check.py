@@ -1563,6 +1563,35 @@ def hint_direct_dependencies(
         return {}
 
 
+def range_fallback_reason(pkg: Package, resolved: Package, target: Target) -> str | None:
+    """Why a missing cell for the picked release might still install: another release fits this target."""
+    files = resolved.files
+    if files and not resolved.only_binary and has_sdist(files):
+        # pip takes an sdist even when this target can't build it (such as iOS), so it does not fall back.
+        return None
+    if not (pkg.spec is not None or pkg.version_from_index or resolved.version_from_index):
+        return None
+    python = f"{target.major}.{target.minor}"
+    if group := pkg.marker_group:
+        # group_answer can reuse a single line's row when its version meets every active line, but a fallback
+        # must meet the intersection, not just that line. Use the lookup for the exact set that holds here.
+        held = frozenset(
+            i for i, markers in enumerate(group.markers) if markers is None or _any_marker(markers, target)
+        )
+        if combined := next((m for m in group.members if held and held in m.marker_sets), None):
+            pkg = combined
+            resolved = pkg.resolutions.get(python, pkg)
+            if not (pkg.spec is not None or pkg.version_from_index or resolved.version_from_index):
+                return None  # The intersection can be an exact pin even when the displayed row is ranged.
+    older = pkg.older_files_by_python.get(python, resolved.older_files)
+    if older is None or status_for(older, target, only_binary=resolved.only_binary, no_binary=resolved.no_binary) in (
+        Status.WHEEL,
+        Status.SOURCE,
+    ):
+        return RANGE_NEWEST_REASON
+    return None
+
+
 def check(sources: list[Source], targets: list[Target]) -> list[Row]:
     rows: list[Row] = []
     for source in sources:
@@ -1633,27 +1662,9 @@ def check(sources: list[Source], targets: list[Target]) -> list[Row]:
                     # No file with a listed sha256 fits here, so pip doesn't filter by them (filter_unallowed_hashes)
                     # and checks its pick against the line's sha384/sha512 hashes too, which wheelgap can't match.
                     status = Status.UNKNOWN
-                if (
-                    needed
-                    and status is Status.MISSING
-                    # pip still takes an sdist it can't build here (Pyodide, iOS), so only a release with no file it
-                    # would take at all (no wheel, and no sdist unless --only-binary) lets an older one install.
-                    and not (files and not resolved.only_binary and has_sdist(files))
-                    and (pkg.spec is not None or pkg.version_from_index or resolved.version_from_index)
-                    # ... and only when one of the other releases it allows has a file pip would take here. With none
-                    # (a single release, or the others need another Python), the install fails: that's `missing`.
-                    and (
-                        resolved.older_files is None
-                        or status_for(
-                            resolved.older_files, t, only_binary=resolved.only_binary, no_binary=resolved.no_binary
-                        )
-                        in (Status.WHEEL, Status.SOURCE)
-                    )
-                ):
-                    # A range or a bare name: pip takes the newest release that has a file here, so an older release
-                    # in the range may install where the newest one checked has none (#929).
+                if needed and status is Status.MISSING and (reason := range_fallback_reason(pkg, resolved, t)):
                     status = Status.UNKNOWN
-                    row.unknown_reasons[t] = RANGE_NEWEST_REASON
+                    row.unknown_reasons[t] = reason
                 if not needed and status not in (Status.WHEEL, Status.NOT_NEEDED) and installed is not None:
                     # No dependency installs it here, but Poetry installs a direct dependency everywhere, and only the
                     # pyproject.toml can say whether it is one. Another version of the name installed here settles it.

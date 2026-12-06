@@ -475,6 +475,27 @@ Windows, double the backslashes in JSON: `"C:\\Users\\you\\.local\\bin\\uvx.exe"
 `~/.config/Claude/logs` (Linux). Docs:
 [Connect to local MCP servers](https://modelcontextprotocol.io/docs/develop/connect-local-servers).
 
+## Goose
+
+Run `goose info` to find your `config.yaml` (usually
+`~/.config/goose/config.yaml` on Linux and macOS, `%APPDATA%\Block\goose\config\config.yaml` on Windows). Add `wheelgap` under
+`extensions:`; if that section already exists, keep your other extensions.
+
+```yaml
+extensions:
+  wheelgap:
+    name: wheelgap
+    type: stdio
+    cmd: uvx
+    args: ["--from", "wheelgap", "wheelgap-mcp"]
+    enabled: true
+```
+
+Start a new Goose session and ask it to call the wheelgap `list_targets` tool.
+It should return supported platform names and version defaults without a
+package lookup. If Goose can't find `uvx`, use the absolute path to the
+executable in `cmd`. Docs: [Goose extensions](https://goose-docs.ai/docs/getting-started/using-extensions/).
+
 ## Try it
 
 Open a project that has a `uv.lock` and ask:

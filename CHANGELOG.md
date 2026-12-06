@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The weekly accuracy benchmark (`scripts/check_against_pip.py --installer uv`) also checks the release `uv pip install` picks for a version range in a Dockerfile against wheelgap's answer, listing expected refusals apart from disagreements; `docs/differences.md` says so. (#950, thanks [@kunalkshah1](https://github.com/kunalkshah1))
+- Apply the older-release fallback rule to the Python API's bare-name checks, to the intersection of requirements whose markers hold on a target, and to hash-constrained pip ranges with a listed hash for an older release (on `--index-url` too, where a hash-pinned range used to ignore `--hash`; a file the index gives no sha256 for still counts, as pip checks it after the download). Pythons that pick the same release keep their own fallback files, so `-p 3.12,3.13` no longer says `missing` on 3.13 because 3.12 had no fallback. (#946, thanks [@kunalkshah1](https://github.com/kunalkshah1))
 
 ## 0.18.0 (2026-12-04)
 
