@@ -1859,6 +1859,30 @@ def test_hashed_range_only_falls_back_to_a_listed_hash(
 
 
 @pytest.mark.parametrize("simple", [False, True])
+def test_hashed_range_falls_back_to_a_file_the_index_gives_no_hash_for(
+    fake_pypi, fake_simple, capsys, tmp_path, monkeypatch, simple
+):
+    # As pip does (_filter_hashes), a file with no sha256 from the index isn't left out: pip checks it after the
+    # download, so an older release's file with no digest may install where the chosen release has none.
+    monkeypatch.chdir(tmp_path)
+    newest = "b" * 64
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "nodigest",
+        {
+            "1.0": [{"filename": "nodigest-1.0-cp313-cp313-win_amd64.whl"}],
+            "2.0": [{"filename": "nodigest-2.0-cp313-cp313-manylinux_2_17_x86_64.whl", "digests": {"sha256": newest}}],
+        },
+    )
+    (tmp_path / "requirements.txt").write_text(f"nodigest>=1 --hash=sha256:{newest}\n", encoding="utf-8")
+    index = ["--index-url", "https://private.example/simple"] if simple else []
+    main(["requirements.txt", "-p", "3.13", "-t", "linux-x86_64,win-amd64", "--json", *index])
+    (row,) = json.loads(capsys.readouterr().out)["packages"]
+    assert row["version"] == "2.0"
+    assert row["results"] == {"linux-x86_64": "wheel", "win-amd64": "unknown"}
+
+
+@pytest.mark.parametrize("simple", [False, True])
 def test_shared_range_row_uses_fallback_for_each_python(fake_pypi, fake_simple, capsys, tmp_path, monkeypatch, simple):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setitem(

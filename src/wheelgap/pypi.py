@@ -1115,7 +1115,8 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
         # allows, counting only files whose Requires-Python admits `python`, as pip does when it falls back. On a uv
         # line, by uv's Requires-Python rule (the upper bound ignored), and resolved per Python for a bare name too.
         def fallback(e: dict) -> bool:
-            if _is_yanked(e) or (pkg.hashes and _sha256(e) not in pkg.hashes):
+            # A file the index gives no sha256 for isn't left out: pip checks it after the download (_filter_hashes).
+            if _is_yanked(e) or (pkg.hashes and _sha256(e) not in (None, *pkg.hashes)):
                 return False
             if not ranged:
                 return True
@@ -1438,7 +1439,7 @@ def _other_matching_files(
         live = [
             e
             for e in before_cutoff(files, exclude_newer)
-            if not e.get("yanked") and takes(e, python) and (not hashes or _sha256(e) in hashes)
+            if not e.get("yanked") and takes(e, python) and (not hashes or _sha256(e) in (None, *hashes))
         ]
         if live:
             usable[version] = [e["filename"] for e in live]

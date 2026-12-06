@@ -504,7 +504,9 @@ Listing only the sdist's hash gives `source`, as pip and uv build it then; listi
 `missing`. If no file of the release has a listed hash, the package is `unknown` (`none of the hashes in
 requirements.txt matches a file of NAME VERSION`), as pip refuses the download. `--explain` names each wheel left
 out: `its hash isn't listed in requirements.txt`. As pip does, a file the index gives no `sha256` for (some mirrors
-behind `WHEELGAP_INDEX_URL`) isn't left out, since pip checks it after the download. A requirement whose hashes are
+behind `WHEELGAP_INDEX_URL`) isn't left out, since pip checks it after the download. For a range, pip filters the
+files of every release the range allows by `--hash`, so an older release with a listed hash (or a file with no
+`sha256`) that fits a target makes it `unknown` rather than `missing`, on PyPI's JSON API and on a simple index alike. A requirement whose hashes are
 all `sha384` or `sha512` is `unknown` (`requirements.txt:3 lists sha512 hashes for NAME, which wheelgap can't match`):
 PyPI gives no such digest, and pip checks them against the file it picks, so wheelgap can't tell which file pip
 accepts. Beside `sha256` ones they count per target: where a file with a listed `sha256` fits, pip installs one of
