@@ -478,7 +478,7 @@ Windows, double the backslashes in JSON: `"C:\\Users\\you\\.local\\bin\\uvx.exe"
 ## Goose
 
 Run `goose info` to find your `config.yaml` (usually
-`~/.config/goose/config.yaml` on Linux and macOS). Add `wheelgap` under
+`~/.config/goose/config.yaml` on Linux and macOS, `%APPDATA%\Block\goose\config\config.yaml` on Windows). Add `wheelgap` under
 `extensions:`; if that section already exists, keep your other extensions.
 
 ```yaml
