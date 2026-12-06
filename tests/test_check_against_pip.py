@@ -698,3 +698,129 @@ def test_main_uv_needs_a_default_cpython(monkeypatch, capsys):
     assert e.value.code == 2
     assert "default (GIL) build of CPython" in capsys.readouterr().err
     assert not calls
+
+
+# Recorded uv 0.13.9 dry-run output. A successful plan does not say whether uv chose a wheel or an sdist.
+@pytest.mark.parametrize(
+    ("requirement", "plan", "version"),
+    [
+        ("requests>=2.30,<3", " + requests==2.34.2", "2.34.2"),
+        ("sktime>=0.1,<0.21", " + sktime==0.20.1", "0.20.1"),
+        ("Django>=4.2,<=5.0rc1", " + django==4.2.30", "4.2.30"),
+        ("torch>=2.2.2,<=2.3.0", " + torch==2.2.2", "2.2.2"),
+    ],
+)
+def test_classify_uv_range_recorded_plan(requirement, plan, version):
+    stderr = f"Resolved 1 package in 4.02s\nWould download 1 package\nWould install 1 package\n{plan}\n"
+    assert script.classify_uv_range(requirement, 0, "", stderr) == version
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr"),
+    [
+        (1, " + torch==2.2.2\n", "error: failed to prepare metadata"),
+        (0, "", "Audited 1 package\n"),
+        (0, "", " + torch==2.2.2\n + other==1\n"),
+        (0, "", " - torch==2.2.1\n + torch==2.2.2\n"),
+        (0, "", " + other==2.2.2\n"),
+        (0, "", " + torch==2.4.0\n"),
+        (0, "", " + torch==garbage\n"),
+    ],
+)
+def test_classify_uv_range_rejects_bad_plans(returncode, stdout, stderr):
+    with pytest.raises(ValueError, match="uv dry run"):
+        script.classify_uv_range("torch>=2.2.2,<=2.3.0", returncode, stdout, stderr)
+
+
+@pytest.mark.parametrize(
+    ("case_index", "selected", "version", "status", "reason", "expected", "exit_code"),
+    [
+        (0, "2.34.2", "2.34.2", "wheel", None, "match", 0),
+        (0, "2.34.2", "2.34.2", "source", None, "match", 0),
+        (0, "2.34.2", "2.32.5", "wheel", None, "disagree", 1),
+        (0, "2.34.2", "2.34.2", "missing", None, "disagree", 1),
+        (0, "2.34.2", None, "unknown", "offline", "error", 2),
+        (1, "0.20.1", None, "unknown", "Requires-Python: uv picks a different release", "expected refusal", 0),
+        (1, "0.20.1", None, "unknown", "connection timed out", "error", 2),
+        (2, "4.2.30", None, "unknown", "specifier explicitly names a pre-release", "expected refusal", 0),
+        (
+            3,
+            "2.2.2",
+            "2.3.0",
+            "unknown",
+            "the newest matching release has no file for this target",
+            "expected refusal",
+            0,
+        ),
+    ],
+)
+def test_check_uv_range(case_index, selected, version, status, reason, expected, exit_code, monkeypatch):
+    case = script.UV_RANGES[case_index]
+    name = script.Requirement(case.requirement).name
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "uv":
+            assert cmd[:4] == ["uv", "pip", "install", "--dry-run"]
+            assert "--no-deps" in cmd and "--only-binary" not in cmd
+            assert cmd[cmd.index("--python-version") + 1] == case.python
+            assert cmd[cmd.index("--python-platform") + 1] == script.uv_platform(case.target)
+            assert cmd[-1] == case.requirement
+            return subprocess.CompletedProcess(cmd, 0, "", f"Would install 1 package\n + {name}=={selected}\n")
+        assert cmd[:3] == [sys.executable, "-m", "wheelgap"]
+        assert cmd[-2:] == ["-t", case.platform]
+        dockerfile = Path(cmd[cmd.index("--dockerfile") + 1])
+        assert f'RUN uv pip install --system "{case.requirement}"' in dockerfile.read_text(encoding="utf-8")
+        row = {
+            "name": name,
+            "version": version,
+            "results": {case.platform: status},
+            "error": reason if case_index != 3 else None,
+            "unknown_reasons": {case.platform: reason} if case_index == 3 else {},
+        }
+        return subprocess.CompletedProcess(cmd, int(status != "wheel"), json.dumps({"packages": [row]}), "")
+
+    monkeypatch.setattr(script.subprocess, "run", run)
+    row = script.check_uv_range(case)
+    assert row["result"] == expected
+    assert row["uv_version"] == selected
+    assert row["reason"] == reason
+    out = io.StringIO()
+    assert script.report_uv_ranges([row], out=out) == exit_code
+    assert case.requirement in out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("args", "ranges_run", "pins_run"),
+    [
+        (["--installer", "uv"], True, True),
+        (["--installer", "uv", "--uv-ranges-only"], True, False),
+        (["--installer", "uv", "requests"], False, True),
+        (["--installer", "uv", "-t", "linux-x86_64"], False, True),
+        ([], False, True),
+    ],
+)
+def test_uv_range_corpus_main(args, ranges_run, pins_run, tmp_path, monkeypatch):
+    seen = []
+    pin_runs = []
+    output = tmp_path / "accuracy.json"
+
+    def check(case):
+        seen.append(case)
+        return {"result": "expected refusal"}
+
+    def compare(*args, **kwargs):
+        pin_runs.append(True)
+        return []
+
+    monkeypatch.setattr(script, "default_cpython", lambda: True)
+    monkeypatch.setattr(script.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, "version\n", ""))
+    monkeypatch.setattr(script, "check_uv_range", check)
+    monkeypatch.setattr(script, "compare", compare)
+    monkeypatch.setattr(script, "report", lambda *a, **kw: 0)
+    monkeypatch.setattr(script, "report_uv_ranges", lambda rows: 2)
+    assert script.main([*args, "--json", str(output)]) == (2 if ranges_run else 0)
+    assert seen == (list(script.UV_RANGES) if ranges_run else [])
+    assert pin_runs == ([True] if pins_run else [])
+    data = json.loads(output.read_text(encoding="utf-8"))
+    assert data["totals"]["checks"] == 0
+    assert ("uv_ranges" in data) is ranges_run

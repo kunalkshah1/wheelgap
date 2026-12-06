@@ -47,6 +47,9 @@ version, the UTC time, the packages and targets, the totals with the mismatch ra
 null when nothing was compared), the same totals per target, and every disagreement and every check that couldn't be
 compared. It's written whenever the text report is, from the same counts (totals()).
 
+The unfiltered uv run also checks four Dockerfile ranges against uv pip install --dry-run, separately from the pin
+totals. Use --installer uv --uv-ranges-only to run just those cases.
+
 It needs the network, so the tests never run it; .github/workflows/accuracy.yml runs it every week. pip runs
 isolated from pip.conf and PIP_* variables, without a cache, and writes only its small report to a temporary folder
 that is deleted after each run.
@@ -70,6 +73,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+
+from packaging.requirements import Requirement
+from packaging.version import InvalidVersion, Version
 
 from wheelgap import Result, __version__, check_packages, make_targets
 from wheelgap.check import Status
@@ -297,7 +303,7 @@ def default_cpython() -> bool:
     return sys.implementation.name == "cpython" and not sysconfig.get_config_var("Py_GIL_DISABLED")
 
 
-def run_uv(name: str, version: str, target: Target, platform: str) -> InstallerAnswer:
+def uv_env(target: Target) -> dict[str, str]:
     # No UV_* settings, and no COLUMNS: uv wraps its diagnostics to it, and classify_uv() reads whole lines.
     env = {
         key: value
@@ -307,16 +313,169 @@ def run_uv(name: str, version: str, target: Target, platform: str) -> InstallerA
     env["UV_NO_WRAP"] = "1"
     if target.platform.startswith("macos-"):
         env["MACOSX_DEPLOYMENT_TARGET"] = uv_deployment_target(target)
+    return env
+
+
+def run_uv(name: str, version: str, target: Target, platform: str) -> InstallerAnswer:
     pin = f"{_key(name)}=={version}"
     # This interpreter, which main() has checked with default_cpython(), not whichever one uv finds.
     cmd = [*uv_command(target, platform), "--python", sys.executable]
     try:
-        proc = subprocess.run(cmd, input=pin + "\n", capture_output=True, text=True, timeout=UV_TIMEOUT, env=env)
+        proc = subprocess.run(
+            cmd, input=pin + "\n", capture_output=True, text=True, timeout=UV_TIMEOUT, env=uv_env(target)
+        )
     except subprocess.TimeoutExpired:
         return InstallerAnswer(error=f"uv timed out after {UV_TIMEOUT} s")
     except OSError as exc:
         return InstallerAnswer(error=f"uv: {exc}")
     return classify_uv(pin, proc.returncode, proc.stdout, proc.stderr)
+
+
+@dataclass(frozen=True)
+class UvRange:
+    requirement: str
+    python: str
+    platform: str
+    refusal: str | None = None
+
+    @property
+    def target(self) -> Target:
+        return make_targets(self.python, self.platform)[0]
+
+
+UV_RANGES = (
+    UvRange("requests>=2.30,<3", "3.13", "linux-x86_64"),
+    UvRange("sktime>=0.1,<0.21", "3.13", "linux-x86_64", "Requires-Python:"),
+    UvRange("Django>=4.2,<=5.0rc1", "3.11", "linux-x86_64", "specifier explicitly names a pre-release"),
+    UvRange("torch>=2.2.2,<=2.3.0", "3.11", "macos-x86_64", "newest matching release has no file for this target"),
+)
+
+
+def classify_uv_range(requirement: str, returncode: int, stdout: str, stderr: str) -> str:
+    """Read the one new install from uv's dry-run plan, never a line from a failed command."""
+    if returncode != 0:
+        detail = next((line for line in stderr.splitlines() if line.startswith("error:")), "no diagnostic")
+        raise ValueError(f"uv dry run failed (exit {returncode}): {detail}")
+    changes = re.findall(r"^\s*[+~-] .+$", f"{stdout}\n{stderr}", re.MULTILINE)
+    planned = re.fullmatch(r"\s*\+ ([\w.-]+)==(\S+)", changes[0]) if len(changes) == 1 else None
+    req = Requirement(requirement)
+    if planned is not None and _key(planned[1]) == _key(req.name):
+        try:
+            version = Version(planned[2])
+        except InvalidVersion:
+            pass
+        else:
+            if req.specifier.contains(version, prereleases=True):
+                return str(version)
+    raise ValueError("uv dry run did not plan exactly one matching install")
+
+
+def run_uv_range(case: UvRange, directory: Path) -> str:
+    target = case.target
+    platform = uv_platform(target)
+    assert platform is not None
+    # An empty target avoids treating an already-installed package as the answer. uv may resolve an sdist here.
+    cmd = [
+        "uv",
+        "pip",
+        "install",
+        "--dry-run",
+        "--target",
+        str(directory / "install"),
+        "--no-deps",
+        "--no-config",
+        "--no-cache",
+        "--default-index",
+        INDEX,
+        "--no-python-downloads",
+        "--python",
+        sys.executable,
+        "--python-version",
+        case.python,
+        "--python-platform",
+        platform,
+        "--color",
+        "never",
+        case.requirement,
+    ]
+    proc = subprocess.run(cmd, cwd=directory, capture_output=True, text=True, timeout=UV_TIMEOUT, env=uv_env(target))
+    return classify_uv_range(case.requirement, proc.returncode, proc.stdout, proc.stderr)
+
+
+def check_uv_range(case: UvRange) -> dict[str, str | None]:
+    outcome = dict.fromkeys(("uv_version", "wheelgap_version", "wheelgap_status", "reason"))
+    outcome.update(requirement=case.requirement, target=label(case.target), result="error")
+    try:
+        with tempfile.TemporaryDirectory(prefix="wheelgap-uv-range-") as root:
+            directory = Path(root)
+            selected = run_uv_range(case, directory)
+            outcome["uv_version"] = selected
+            dockerfile = directory / "Dockerfile"
+            dockerfile.write_text(
+                f"FROM --platform=linux/amd64 python:{case.python}-slim\n"
+                f'RUN uv pip install --system "{case.requirement}"\n',
+                encoding="utf-8",
+            )
+            # Explicit target overrides the image platform for the macOS case. No Docker daemon is needed.
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "wheelgap",
+                    "--dockerfile",
+                    str(dockerfile),
+                    "--dockerfile-inputs",
+                    "--json",
+                    "--no-cache",
+                    "-p",
+                    case.python,
+                    "-t",
+                    case.platform,
+                ],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                timeout=UV_TIMEOUT,
+                env={key: value for key, value in os.environ.items() if not key.upper().startswith("WHEELGAP_")},
+            )
+        if proc.returncode not in (0, 1):
+            raise ValueError(f"wheelgap exited {proc.returncode}: {proc.stderr.strip()}")
+        (row,) = json.loads(proc.stdout)["packages"]
+        if _key(row["name"]) != _key(Requirement(case.requirement).name):
+            raise ValueError("wheelgap reported a different package")
+        version = row["version"]
+        status = row["results"][case.platform]
+        reason = row["error"] or row.get("unknown_reasons", {}).get(case.platform)
+        outcome.update(wheelgap_version=version, wheelgap_status=status, reason=reason)
+        if status == "unknown":
+            if case.refusal and reason and case.refusal in reason:
+                outcome["result"] = "expected refusal"
+            else:
+                outcome["reason"] = reason or "wheelgap reported unknown without a reason"
+        elif status in ("wheel", "source", "missing"):
+            outcome["result"] = (
+                "match" if status != "missing" and version and Version(version) == Version(selected) else "disagree"
+            )
+        else:
+            raise ValueError(f"unexpected wheelgap status: {status}")
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+        outcome["reason"] = str(exc)
+    return outcome
+
+
+def report_uv_ranges(rows: Sequence[dict[str, str | None]], out=sys.stdout) -> int:
+    print("\nuv pip install range selections (separate from the pin totals):", file=out)
+    for row in rows:
+        wheelgap = " ".join(value for key in ("wheelgap_version", "wheelgap_status") if (value := row[key]))
+        print(
+            f"  {row['requirement']} on {row['target']}: uv {row['uv_version'] or '-'}, "
+            f"wheelgap {wheelgap or '-'}: {row['result']}",
+            file=out,
+        )
+        if row["reason"]:
+            print(f"    {row['reason']}", file=out)
+    states = {row["result"] for row in rows}
+    return 1 if "disagree" in states else 2 if "error" in states else 0
 
 
 @dataclass(frozen=True)
@@ -589,7 +748,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--json", metavar="FILE", help="also write the results to FILE as JSON: totals, mismatch rate, each difference"
     )
+    parser.add_argument(
+        "--uv-ranges-only", action="store_true", help="run only the four built-in uv pip install range cases"
+    )
     args = parser.parse_args(argv)
+    if args.uv_ranges_only and (args.installer != "uv" or args.packages or args.target):
+        parser.error("--uv-ranges-only requires --installer uv without package or target filters")
     targets = default_targets()
     if args.target:
         targets = [t for t in targets if label(t) in args.target or t.platform in args.target]
@@ -611,10 +775,17 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("pip isn't installed in this environment; run it with `uv run --with pip python ...`")
         parser.error(f"couldn't get uv's version: {version.stderr.strip()}")
     print(version.stdout.strip(), file=sys.stderr)
-    packages = args.packages or PACKAGES
-    names = ", ".join(map(label, targets))
-    print(f"Checking {len(packages)} packages on {len(targets)} targets: {names}", file=sys.stderr)
-    checks = compare(packages, targets, workers=args.workers, installer=args.installer)
+    packages = [] if args.uv_ranges_only else args.packages or PACKAGES
+    checks = []
+    if packages:
+        names = ", ".join(map(label, targets))
+        print(f"Checking {len(packages)} packages on {len(targets)} targets: {names}", file=sys.stderr)
+        checks = compare(packages, targets, workers=args.workers, installer=args.installer)
+    ranges = (
+        [check_uv_range(case) for case in UV_RANGES]
+        if args.installer == "uv" and not args.packages and not args.target
+        else []
+    )
     if args.json:
         data = results(
             checks,
@@ -622,10 +793,14 @@ def main(argv: list[str] | None = None) -> int:
             # pip's line names the folder it runs from: leave that out of a file meant to be shared.
             installer_version=re.sub(r" from .* \(python", " (python", version.stdout.strip()),
             packages=packages,
-            targets=targets,
+            targets=[] if args.uv_ranges_only else targets,
         )
+        if ranges:
+            data["uv_ranges"] = ranges
         Path(args.json).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return report(checks, installer=args.installer)
+    pins_code = 0 if args.uv_ranges_only else report(checks, installer=args.installer)
+    ranges_code = report_uv_ranges(ranges) if ranges else 0
+    return 1 if 1 in (pins_code, ranges_code) else max(pins_code, ranges_code)
 
 
 def run(argv: list[str] | None = None) -> int:
