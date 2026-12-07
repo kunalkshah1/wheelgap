@@ -170,7 +170,12 @@ def write_target(source: Source) -> WriteTarget:
     path = found[0] if found is not None else here / "pyproject.toml"
     if path.is_symlink() or not path.is_file():
         raise SourceError(f"--write needs an existing, regular project settings file, not {path}")
+    # The file is replaced, not edited in place: that would get around a read-only file and split a hard link.
+    if not os.access(path, os.W_OK):
+        raise SourceError(f"{path}: --write won't replace a read-only settings file")
     try:
+        if path.stat().st_nlink > 1:
+            raise SourceError(f"{path}: --write won't replace a settings file with other hard links to it")
         return WriteTarget(path, path.read_bytes())
     except OSError as e:
         raise SourceError(f"{path}: couldn't read uv settings for --write ({e})") from None

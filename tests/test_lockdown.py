@@ -4,6 +4,7 @@ What the settings do was checked with uv 0.13.1 and pip 26.0.1 on throwaway pack
 these tests pin what wheelgap prints for them, offline or against the fake index."""
 
 import json
+import os
 import stat
 import tomllib
 from codecs import BOM_UTF8
@@ -588,6 +589,8 @@ def test_write_handles_table_layouts_without_reserializing(capsys, fake_pypi, tm
         ("pip", "takes a project's uv.lock, not a requirements file"),
         ("inline", "can't safely edit this TOML layout"),
         ("no-config", "needs an existing, regular project settings file"),
+        ("read-only", "won't replace a read-only settings file"),
+        ("hard-link", "other hard links to it"),
         ("empty", "has no packages to plan for"),
     ],
 )
@@ -618,6 +621,10 @@ def test_write_refusals_leave_files_unchanged(capsys, fake_pypi, tmp_path, case,
         pyproject.write_bytes(b"tool = { uv = { compile-bytecode = true } }\n" + pyproject.read_bytes())
     if case == "no-config":
         pyproject.unlink()
+    if case == "read-only":
+        pyproject.chmod(0o444)
+    if case == "hard-link":
+        os.link(pyproject, tmp_path / "pyproject-link.toml")
 
     def files():
         return {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()}

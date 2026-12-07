@@ -444,7 +444,8 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--write",
         action="store_true",
-        help="with --lockdown, write a complete uv plan into the project settings file; without it, only print",
+        help="with --lockdown, write a complete uv plan into the project's uv.toml or [tool.uv]; lockdown otherwise "
+        "only prints the plan",
     )
     p.add_argument(
         "--lockdown-format",

@@ -1056,7 +1056,8 @@ with `--json`, that confirmation goes to stderr and the JSON plan is unchanged.
 
 `--write` refuses inherited settings rather than editing or hiding them, and won't replace existing build
 settings, write an incomplete plan, write with missing packages or a narrowed selection of extras or groups, or
-write when offline. Use the read-only plan for pip requirements, for `--lockdown-format`, or if the settings file
+write when offline. It also refuses a read-only or hard-linked settings file, since the file is replaced rather
+than edited in place. Use the read-only plan for pip requirements, for `--lockdown-format`, or if the settings file
 can't be edited safely. Check every target you install on before applying the plan.
 
 ```console
