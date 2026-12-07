@@ -27,6 +27,7 @@ from .logsafe import redact
 from .sources import (
     _COMMENT_RE,
     Package,
+    Source,
     SourceError,
     _abbreviated_include,
     _join_continued_lines,
@@ -4941,6 +4942,23 @@ def _satisfies(pin: str | None, spec: str | None) -> bool:
         return True
 
 
+def _uv_only_settings(source: Source) -> list[str]:
+    """The uv settings a pyproject.toml read applies that `pip install .` ignores: they'd change which release or
+    which index a row is answered for, or whether it may use a wheel."""
+    found = []
+    if source.exclude_newer is not None or source.exclude_newer_package or source.exclude_newer_unread:
+        found.append("exclude-newer")
+    rules = source.uv_rules
+    if rules is not None:
+        if rules.sources:
+            found.append("[tool.uv.sources]")
+        found.extend(rules.policy.settings_on())
+        index = rules.package_index
+        if index.default or index.no_index or index.extra:
+            found.append("an index setting")
+    return found
+
+
 def _dockerfile_requirements(
     text: str,
     context: Path,
@@ -5469,6 +5487,13 @@ def _dockerfile_requirements(
             raise DockerfileError(f"line {number}: pip install .: pyproject.toml: {error}") from None
         if source.pyproject_groups_only:
             raise DockerfileError(f"line {number}: pip install .: pyproject.toml has no [project] table")
+        if uv_only := _uv_only_settings(source):
+            # The pyproject reader answers as uv would (wheelgap pyproject.toml); pip ignores these settings, so the
+            # rows would show uv's answer for an install pip makes.
+            raise DockerfileError(
+                f"line {number}: pip install .: pyproject.toml has uv settings that pip ignores "
+                f"({', '.join(uv_only)}), so wheelgap can't answer as pip installs it"
+            )
         report.projects.add(host)
         report.notes.append(
             (

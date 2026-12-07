@@ -3490,6 +3490,30 @@ def test_cli_dockerfile_inputs_local_project_uses_later_copy_and_reports_kept_ve
     assert "already installed by line 4 (requirements.txt)" in kept["message"]
 
 
+@pytest.mark.parametrize(
+    "uv, setting",
+    [
+        ('[tool.uv]\nexclude-newer = "2024-06-01T00:00:00Z"\n', "exclude-newer"),
+        ('[tool.uv.sources]\npurewheel = { git = "https://example.com/purewheel.git" }\n', "[tool.uv.sources]"),
+        ("[tool.uv]\nno-binary = true\n", "no-binary"),
+        (
+            '[[tool.uv.index]]\nname = "mirror"\nurl = "https://mirror.example/simple"\ndefault = true\n',
+            "an index setting",
+        ),
+    ],
+)
+def test_dockerfile_inputs_local_project_refuses_uv_settings_pip_ignores(tmp_path, uv, setting):
+    # `wheelgap pyproject.toml` answers as uv would; `pip install .` ignores [tool.uv], so a uv setting that changes
+    # which release, which index or whether a wheel is used must not shape the rows for a pip install.
+    dockerfile = _context(tmp_path, _LOCAL_INSTALL + "RUN pip install .\n", [])
+    (tmp_path / "pyproject.toml").write_text(_LOCAL_PROJECT + "\n" + uv, encoding="utf-8")
+    with pytest.raises(
+        DockerfileError, match=r":4: pip install \.: pyproject\.toml has uv settings that pip ignores"
+    ) as e:
+        dockerfile_requirements(dockerfile)
+    assert setting in str(e.value)
+
+
 def test_dockerfile_inputs_local_project_refuses_an_earlier_change(tmp_path):
     dockerfile = _context(
         tmp_path, _LOCAL_INSTALL + "RUN sed -i s/purewheel/six/ pyproject.toml\nRUN pip install .\n", []
