@@ -4,6 +4,9 @@ What the settings do was checked with uv 0.13.1 and pip 26.0.1 on throwaway pack
 these tests pin what wheelgap prints for them, offline or against the fake index."""
 
 import json
+import stat
+import tomllib
+from codecs import BOM_UTF8
 
 import pytest
 from conftest import FAKE_INDEX
@@ -494,3 +497,187 @@ def test_lockdown_json_keeps_the_gap_wheel_fix_of_an_allowed_package(
     assert row["fix"]["win-amd64"]["kind"] == "gap_wheel"
     assert data["fix_summary"]["gap_wheel"] == 1
     assert "--fix" not in err
+
+
+@pytest.mark.parametrize("local_uv", [False, True])
+def test_write_preserves_bytes_and_prefers_uv_toml(capsys, fake_pypi, tmp_path, local_uv):
+    lock = _uv_project(tmp_path, _app("sdistonly"), _pkg("sdistonly", "1.0"))
+    pyproject = tmp_path / "pyproject.toml"
+    uv_file = tmp_path / "uv.toml"
+    # A setting in the shadowed [tool.uv] table doesn't count and must not be changed.
+    original_py = pyproject.read_bytes() + b"\n[tool.uv] # configuration\ncompile-bytecode = true\n"
+    if local_uv:
+        original_py += b"no-build = false\n"
+    pyproject.write_bytes(original_py)
+    original_uv = (
+        b'# uv configuration\ncompile-bytecode = false\n\n[[index]]\nname = "pypi"\nurl = "https://pypi.org/simple"\n'
+    )
+    if local_uv:
+        uv_file.write_bytes(original_uv)
+    before_lock = (tmp_path / "uv.lock").read_bytes()
+    code, preview, _ = run(capsys, "lockdown", lock, *LINUX_WIN, "--json")
+    assert code == 0
+    assert pyproject.read_bytes() == original_py
+    if local_uv:
+        assert uv_file.read_bytes() == original_uv
+    else:
+        assert not uv_file.exists()
+
+    code, written, err = run(capsys, "lockdown", lock, *LINUX_WIN, "--json", "--write")
+    settings = b'no-build = true\nno-binary-package = ["sdistonly"]\n'
+    assert code == 0 and written == preview
+    if local_uv:
+        assert f"wrote no-build, no-binary-package to {uv_file}" in err
+        assert uv_file.read_bytes() == settings + original_uv
+        assert pyproject.read_bytes() == original_py
+    else:
+        assert f"wrote no-build, no-binary-package to {pyproject} ([tool.uv])" in err
+        assert pyproject.read_bytes() == original_py.replace(b"compile-bytecode", settings + b"compile-bytecode")
+        assert not uv_file.exists()
+    assert (tmp_path / "uv.lock").read_bytes() == before_lock
+
+    chosen = uv_file if local_uv else pyproject
+    after = chosen.read_bytes()
+    code, _, err = run(capsys, "lockdown", lock, *LINUX_WIN, "--write", "--exit-zero")
+    assert code == 2 and f"{chosen} sets no-build, no-binary-package" in err
+    assert after == chosen.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        b"",
+        b'\n[tool . "uv"] # last line has no newline',
+        b'\n[tool.uv.sources]\ndep = { path = "../dep" }\n',
+        b"\n[tool]\nuv.compile-bytecode = true\n",
+    ],
+)
+def test_write_handles_table_layouts_without_reserializing(capsys, fake_pypi, tmp_path, layout):
+    lock = _uv_project(tmp_path, _app("haswheel"), _pkg("haswheel", "2.0", wheels=["haswheel-2.0-py3-none-any.whl"]))
+    pyproject = tmp_path / "pyproject.toml"
+    # A line that only LOOKS like a table header is unsafe to edit, even with no existing explicit table.
+    project = pyproject.read_bytes() + b'''description = """A string\n[tool.uv]\nnot a table"""\n'''
+    original = BOM_UTF8 + (project + layout).replace(b"\n", b"\r\n")
+    pyproject.write_bytes(original)
+    pyproject.chmod(0o640)
+    mode = stat.S_IMODE(pyproject.stat().st_mode)
+
+    code, out, _ = run(capsys, lock, *LINUX_WIN, "--lockdown", "--write")
+    assert code == 0 and f"Wrote these uv settings to {pyproject} ([tool.uv]):" in out
+    after = pyproject.read_bytes()
+    assert after.startswith(BOM_UTF8)
+    assert b"\n" not in after.replace(b"\r\n", b"")
+    expected = tomllib.loads(original.decode("utf-8-sig"))
+    expected.setdefault("tool", {}).setdefault("uv", {})["no-build"] = True
+    assert tomllib.loads(after.decode("utf-8-sig")) == expected
+    assert stat.S_IMODE(pyproject.stat().st_mode) == mode
+    assert b'description = """A string\r\n[tool.uv]\r\nnot a table"""\r\n' in after
+    assert b"no-binary-package" not in after
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("inherited", "won't change or hide inherited uv settings"),
+        ("existing", "sets no-build"),
+        ("offline", "can't be used with --offline"),
+        ("configured-offline", "can't be used with offline = true"),
+        ("selection", "only selected extras or groups were checked"),
+        ("split", "the lockdown plan is incomplete"),
+        ("missing", "packages are missing on a checked target"),
+        ("pip", "takes a project's uv.lock, not a requirements file"),
+        ("inline", "can't safely edit this TOML layout"),
+        ("no-config", "needs an existing, regular project settings file"),
+        ("empty", "has no packages to plan for"),
+    ],
+)
+def test_write_refusals_leave_files_unchanged(capsys, fake_pypi, tmp_path, case, expected):
+    project = tmp_path / "app"
+    project.mkdir()
+    wheel = ("fastlib-2.0-cp313-cp313-manylinux_2_17_x86_64.whl",)
+    lock = _uv_project(project, _app("fastlib"), _pkg("fastlib", "2.0", sdist=case != "missing", wheels=wheel))
+    if case == "empty":
+        lock = _uv_project(project)
+    pyproject = project / "pyproject.toml"
+    options = ["-p", "3.13", "-t", "linux-x86_64" if case not in ("split", "missing") else "linux-x86_64,win-amd64"]
+    if case == "inherited":
+        (tmp_path / "uv.toml").write_bytes(b"# shared configuration\ncompile-bytecode = true\n")
+    if case == "existing":
+        pyproject.write_bytes(pyproject.read_bytes() + b"\n[tool.uv]\nno-build = false\n")
+    if case == "offline":
+        options.append("--offline")
+    if case == "configured-offline":
+        pyproject.write_bytes(pyproject.read_bytes() + b"\n[tool.wheelgap]\noffline = true\n")
+    if case == "selection":
+        options.append("--no-dev")
+    if case == "pip":
+        reqs = project / "requirements.txt"
+        reqs.write_bytes(b"fastlib==2.0\n")
+        lock = str(reqs)
+    if case == "inline":
+        pyproject.write_bytes(b"tool = { uv = { compile-bytecode = true } }\n" + pyproject.read_bytes())
+    if case == "no-config":
+        pyproject.unlink()
+
+    def files():
+        return {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()}
+
+    before = files()
+    code, out, err = run(capsys, "lockdown", lock, *options, "--write", "--exit-zero", "--json")
+    assert code == 2 and expected in err
+    assert expected in json.loads(out)["error"]["message"]
+    assert files() == before
+
+
+def test_write_failed_replace_is_atomic(capsys, fake_pypi, monkeypatch, tmp_path):
+    lock = _uv_project(tmp_path, _app("haswheel"), _pkg("haswheel", "2.0", wheels=["haswheel-2.0-py3-none-any.whl"]))
+    pyproject = tmp_path / "pyproject.toml"
+    original = pyproject.read_bytes()
+    paths = set(tmp_path.iterdir())
+    real_replace = lockdown.os.replace
+
+    def fail_replace(src, dst):
+        if dst != pyproject:
+            return real_replace(src, dst)
+        assert src.parent == dst.parent
+        assert src.read_bytes().endswith(b"[tool.uv]\nno-build = true\n")
+        assert dst.read_bytes() == original
+        raise PermissionError("test replacement failure")
+
+    monkeypatch.setattr(lockdown.os, "replace", fail_replace)
+    code, out, err = run(capsys, "lockdown", lock, *LINUX_WIN, "--write")
+    assert code == 2 and not out and "test replacement failure" in err
+    assert pyproject.read_bytes() == original
+    assert set(tmp_path.iterdir()) == paths
+
+
+def test_write_wont_overwrite_edits_made_while_planning(capsys, fake_pypi, monkeypatch, tmp_path):
+    lock = _uv_project(tmp_path, _app("haswheel"), _pkg("haswheel", "2.0", wheels=["haswheel-2.0-py3-none-any.whl"]))
+    pyproject = tmp_path / "pyproject.toml"
+    user_edit = pyproject.read_bytes() + b"# edited while looking up packages\n"
+    make_plan = lockdown.plan
+
+    def plan_then_edit(*args):
+        result = make_plan(*args)
+        pyproject.write_bytes(user_edit)
+        return result
+
+    monkeypatch.setattr(lockdown, "plan", plan_then_edit)
+    code, out, err = run(capsys, "lockdown", lock, *LINUX_WIN, "--write")
+    assert code == 2 and not out and "uv settings changed while planning" in err
+    assert pyproject.read_bytes() == user_edit
+
+
+@pytest.mark.parametrize(
+    "command,flags,message",
+    [
+        ([], [], "--write needs --lockdown"),
+        (["lockdown"], ["--lockdown-format", "env"], "--write can't be used with --lockdown-format"),
+        (["lockdown"], ["--suggest-targets", "."], "--write can't be used with --suggest-targets"),
+    ],
+)
+def test_write_refuses_incompatible_cli_modes(capsys, tmp_path, command, flags, message):
+    lock = _uv_project(tmp_path, _app())
+    with pytest.raises(SystemExit) as error:
+        run(capsys, *command, lock, "--write", *flags)
+    assert error.value.code == 2 and message in capsys.readouterr().err

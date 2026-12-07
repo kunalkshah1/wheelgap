@@ -1044,6 +1044,24 @@ wheelgap lockdown uv.lock -p 3.13 -t linux-x86_64,linux-aarch64,win-amd64
 wheelgap lockdown requirements.txt -p 3.12 --distro alpine --deps
 ```
 
+### `--write` (with `--lockdown`) {#lockdown-write}
+
+`wheelgap lockdown --write uv.lock ...` applies a complete uv plan to the project's settings. Without `--write`,
+lockdown only prints advice. With it, an existing local `uv.toml` wins even when `pyproject.toml` also has
+`[tool.uv]`. Otherwise the command inserts the keys in `[tool.uv]` in the existing local `pyproject.toml`,
+creating the table if needed. It doesn't change `uv.lock`, preserves comments and unrelated settings, and
+validates the proposed TOML before atomically replacing the file. It names the file and the keys written;
+with `--json`, that confirmation goes to stderr and the JSON plan is unchanged.
+
+`--write` refuses inherited settings rather than editing or hiding them, and won't replace existing build
+settings, write an incomplete plan, write with missing packages or a narrowed selection of extras or groups, or
+write when offline. Use the read-only plan for pip requirements, for `--lockdown-format`, or if the settings file
+can't be edited safely. Check every target you install on before applying the plan.
+
+```console
+wheelgap lockdown --write uv.lock -p 3.13 -t linux-x86_64,linux-aarch64,win-amd64
+```
+
 ### `--lockdown-format` {#lockdown-format}
 
 With `--lockdown`, print the same plan as uv's environment variables instead of settings-file lines. `env` gives

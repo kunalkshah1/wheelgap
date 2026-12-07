@@ -442,6 +442,11 @@ def make_parser() -> argparse.ArgumentParser:
         "requirements file (also `wheelgap lockdown ...`); turns on --fix unless offline",
     )
     p.add_argument(
+        "--write",
+        action="store_true",
+        help="with --lockdown, write a complete uv plan into the project settings file; without it, only print",
+    )
+    p.add_argument(
         "--lockdown-format",
         choices=["env", "dockerfile"],
         help="with --lockdown, print the plan as uv's environment variables instead of settings-file lines: plain "
@@ -2332,6 +2337,28 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         parser.error("--lockdown and --print-gap-wheel-snippet each print their own settings: use one at a time")
     if args.lockdown_format and not args.lockdown:
         parser.error("--lockdown-format needs --lockdown")
+    if args.write:
+        if not args.lockdown:
+            parser.error("--write needs --lockdown")
+        incompatible = [
+            flag
+            for flag, used in (
+                ("--lockdown-format", args.lockdown_format),
+                ("--dockerfile", args.dockerfile),
+                ("--list-targets", args.list_targets),
+                ("--suggest-targets", args.suggest_targets is not None),
+                ("--clear-cache", args.clear_cache),
+                ("--junit", args.junit is not None),
+                ("--sarif", args.sarif is not None),
+                ("--gitlab-code-quality", args.gitlab_code_quality is not None),
+                ("--badge", args.badge is not None),
+                ("--write-constraints", args.write_constraints is not None),
+            )
+            if used
+        ]
+        if incompatible:
+            parser.error(f"--write can't be used with {', '.join(incompatible)}")
+    write_target: lockdown.WriteTarget | None = None
     if args.print_gap_wheel_snippet:
         if not args.fix:
             parser.error("--print-gap-wheel-snippet needs --fix")
@@ -2553,6 +2580,8 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         # offline = true is a project default, so --online on the command line wins over it.
         offline = args.offline or (config.get("offline", False) and not args.online)
         offline_how = "--offline" if args.offline else "offline = true in [tool.wheelgap]"
+        if args.write and offline:
+            raise SourceError(f"--write can't be used with {offline_how}; run without --write to see the plan")
         if args.lockdown and not offline:
             args.fix = True  # the way out for a package no setting can allow exactly
         # Quiet only changes the text output, so it can't clash with --explain when printing JSON or Markdown.
@@ -2912,7 +2941,9 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 "(--fix alone covers the others)"
             )
         if args.lockdown:
-            lockdown.check_input(sources, args.lockdown_format)  # before any lookup, as for --print-gap-wheel-snippet
+            source = lockdown.check_input(sources, args.lockdown_format)  # before any lookup
+            if args.write:
+                write_target = lockdown.write_target(source)
         if default_platforms:
             # Nobody asked for these platforms, so a uv.lock made with [tool.uv] environments is checked on the
             # default platforms it was locked for. One it covers for some of the Pythons only stays, and is an
@@ -3697,6 +3728,14 @@ def _main(argv: list[str], project: Path | None = None) -> int:
     if args.lockdown:
         try:
             lockdown_plan = lockdown.plan(sources[0], installed_rows, targets)
+            if write_target is not None:
+                if not installed_rows and not lockdown_plan.allowed:
+                    raise SourceError("--write has no packages to plan for")
+                lockdown.write_settings(lockdown_plan, sources[0], write_target)
+                if args.json:
+                    keys = ", ".join(line.partition(" = ")[0] for line in lockdown_plan.settings())
+                    table = f" ({lockdown_plan.table})" if lockdown_plan.table else ""
+                    print(f"wheelgap: wrote {keys} to {write_target.path}{table}", file=sys.stderr)
         except SourceError as e:
             print(f"wheelgap: error: {e}", file=sys.stderr)
             return input_error_json(e) if args.json else 2
@@ -3721,7 +3760,14 @@ def _main(argv: list[str], project: Path | None = None) -> int:
             print(style.dim("No packages to check."))
             return 0
         for ln in lockdown.text_lines(
-            lockdown_plan, multi_py, fix_cells, style.bold, style.yellow, style.dim, args.lockdown_format
+            lockdown_plan,
+            multi_py,
+            fix_cells,
+            style.bold,
+            style.yellow,
+            style.dim,
+            args.lockdown_format,
+            write_target.path if write_target is not None else None,
         ):
             print(ln)
         for r in installed_rows:

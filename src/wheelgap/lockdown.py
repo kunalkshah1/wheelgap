@@ -25,7 +25,14 @@ couldn't look up: the plan is never a guess.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import os
+import re
+import stat
+import tempfile
+import tomllib
+from codecs import BOM_UTF8
+from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -39,6 +46,9 @@ from .targets import PLATFORMS, Target
 UV, PIP = "uv", "pip"
 # Non-index packages in a uv.lock that uv builds from their own source unless no-build stops it.
 _UV_SOURCE_TREES = ("git", "path", "directory", "url", "editable")
+_TOOL_HEADER = rb"""\[\s*(?:tool|"tool"|'tool')\s*"""
+_UV_HEADER = re.compile(_TOOL_HEADER + rb"""\.\s*(?:uv|"uv"|'uv')\s*\][ \t]*(?:\#.*)?$""")
+_TOOL_TABLE = re.compile(_TOOL_HEADER + rb"""\][ \t]*(?:\#.*)?$""")
 
 
 @dataclass
@@ -139,6 +149,115 @@ def uv_settings_file(source: Source) -> tuple[Path, dict] | None:
         return None
     folder = _input_folder(source.path)
     return _find_uv_settings(folder, folder / "pyproject.toml")
+
+
+@dataclass(frozen=True)
+class WriteTarget:
+    """The project-local file and its contents before any lookups for the plan."""
+
+    path: Path
+    original: bytes
+
+
+def write_target(source: Source) -> WriteTarget:
+    """Select the settings file without editing it. Never write inherited or linked settings."""
+    if source.kind != UV or source.path is None:
+        raise SourceError("--write takes a project's uv.lock, not a requirements file")
+    here = _input_folder(source.path)
+    found = uv_settings_file(source)
+    if found is not None and found[0].parent != here:
+        raise SourceError(f"--write won't change or hide inherited uv settings from {found[0]}")
+    path = found[0] if found is not None else here / "pyproject.toml"
+    if path.is_symlink() or not path.is_file():
+        raise SourceError(f"--write needs an existing, regular project settings file, not {path}")
+    try:
+        return WriteTarget(path, path.read_bytes())
+    except OSError as e:
+        raise SourceError(f"{path}: couldn't read uv settings for --write ({e})") from None
+
+
+def _edited_settings(target: WriteTarget, settings: list[str]) -> bytes:
+    """Insert new lines without reserializing TOML. Keep a candidate only if it parses to exactly the intended edit."""
+    original = target.original
+    start = len(BOM_UTF8) if original.startswith(BOM_UTF8) else 0
+    newline = b"\r\n" if b"\r\n" in original else b"\n"
+    data = tomllib.loads(original.decode("utf-8-sig"))
+    standalone = target.path.name == "uv.toml"
+    uv = data if standalone else data.setdefault("tool", {}).setdefault("uv", {})
+    if any(k in uv for k in _UV_BUILD_RESTRICTIONS):
+        raise SourceError(f"{target.path}: --write won't replace existing build settings")
+    uv.update(tomllib.loads("\n".join(settings)))
+
+    def lines(prefix: str = "") -> bytes:
+        return newline.join((prefix + setting).encode("utf-8") for setting in settings) + newline
+
+    def insert(at: int, added: bytes) -> bytes:
+        # If this is after a header without a final line ending, supply the separator it needs.
+        sep = newline if at > start and original[at - 1 : at] != b"\n" else b""
+        return original[:at] + sep + added + original[at:]
+
+    def candidates() -> Iterator[bytes]:
+        if standalone:
+            yield insert(start, lines())
+            return
+        at = start
+        for line in original[start:].splitlines(keepends=True):
+            at += len(line)
+            header = line.strip(b" \t\r\n")
+            if _UV_HEADER.fullmatch(header):
+                yield insert(at, lines())
+            elif _TOOL_TABLE.fullmatch(header):
+                # For an existing [tool] table with dotted uv keys.
+                yield insert(at, lines("uv."))
+        # An absent or implicit table can be opened explicitly. Root-level dotted keys need the same spelling.
+        yield insert(len(original), newline + b"[tool.uv]" + newline + lines())
+        yield insert(start, lines("tool.uv."))
+
+    for proposed in candidates():
+        try:
+            if tomllib.loads(proposed.decode("utf-8-sig")) == data:
+                return proposed
+        except tomllib.TOMLDecodeError:
+            pass
+    raise SourceError(f"{target.path}: --write can't safely edit this TOML layout; add the printed settings by hand")
+
+
+def write_settings(out: Plan, source: Source, target: WriteTarget) -> None:
+    """Apply a complete plan to the checked file with a same-directory atomic replacement."""
+    if not out.complete or out.narrowed or out.missing:
+        reason = (
+            "packages are missing on a checked target"
+            if out.missing
+            else "only selected extras or groups were checked"
+            if out.narrowed
+            else "the lockdown plan is incomplete"
+        )
+        raise SourceError(f"--write won't change uv settings: {reason}; run without --write to see the plan")
+
+    def unchanged() -> None:
+        if write_target(source) != target:
+            raise SourceError(f"{target.path}: uv settings changed while planning; run --write again")
+
+    path = target.path
+    temp: Path | None = None
+    try:
+        unchanged()
+        proposed = _edited_settings(target, out.settings())
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(proposed)
+            handle.flush()
+            os.fsync(handle.fileno())
+        # Don't change the original's read/write permissions when replacing it with the temp file.
+        temp.chmod(stat.S_IMODE(path.stat().st_mode))
+        unchanged()
+        os.replace(temp, path)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise SourceError(f"{path}: couldn't write uv settings ({e})") from None
+    finally:
+        if temp is not None:
+            with suppress(OSError):
+                temp.unlink(missing_ok=True)
 
 
 def _packages(source: Source) -> list:
@@ -303,6 +422,7 @@ def text_lines(
     warn: Callable[[str], str] = str,
     dim: Callable[[str], str] = str,
     settings_format: str | None = None,
+    written_to: Path | None = None,
 ) -> list[str]:
     out: list[str] = []
     builds = plan.allowed + plan.split
@@ -331,7 +451,11 @@ def text_lines(
     else:
         out.append(f"No package builds from source on the {_count(plan.targets)} checked.")
     out.append("")
-    if settings_format is not None:
+    if written_to is not None:
+        table = f" ({plan.table})" if plan.table else ""
+        out.append(f"Wrote these uv settings to {written_to}{table}:")
+        settings = plan.settings()
+    elif settings_format is not None:
         where = "in a Dockerfile" if settings_format == "dockerfile" else "in a CI job's environment"
         out.append(f"To stop every other package from building, set these environment variables {where}:")
         settings = plan.env_settings(dockerfile=settings_format == "dockerfile")
