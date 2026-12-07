@@ -139,6 +139,7 @@ wheelgap --dockerfile Dockerfile
 wheelgap --dockerfile Dockerfile -p 3.13 -t linux-x86_64 --glibc 2.39
 
 # ...and check what it installs with RUN pip install -r requirements.txt
+# or the direct dependencies of RUN pip install . from a copied pyproject.toml
 wheelgap --dockerfile Dockerfile --dockerfile-inputs
 
 # ...built with `docker build -f docker/Dockerfile .`? Name the build context too

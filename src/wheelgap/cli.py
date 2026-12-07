@@ -2611,6 +2611,12 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                             file=sys.stderr,
                         )
                         continue
+                    if requirements in inputs_report.projects:
+                        print(
+                            f"wheelgap: note: {args.dockerfile}:{install_line}: RUN pip install . reads {requirements}",
+                            file=sys.stderr,
+                        )
+                        continue
                     # Every file read: the requirements file and what it includes, then each -c file of the line
                     # and what that includes (a -r in a constraints file is requirements, a -c more constraints).
                     files = ", ".join(
@@ -2846,6 +2852,8 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                 docker_kinds = {
                     req: "uv"
                     if (line, req) in uv_syncs
+                    else "pyproject"
+                    if req in inputs_report.projects
                     else "pylock"
                     if _PIP_PYLOCK_NAME_RE.fullmatch(req.name)
                     else "requirements"
@@ -2960,6 +2968,11 @@ def _main(argv: list[str], project: Path | None = None) -> int:
         if args.no_dev and args.group is None and group_names is not None:
             group_names = [name for name in group_names if canonicalize_name(name) != "dev"]
         from_cli = args.extra is not None or args.group is not None or args.all_extras or args.no_dev
+        if inputs_report.projects and (from_cli or args.only_group):
+            raise SourceError(
+                "--extra, --all-extras, --group, --only-group and --no-dev don't apply to "
+                "pip install . with --dockerfile-inputs: that install selects only direct project dependencies"
+            )
         # pyproject.toml inputs take --extra / --all-extras for [project] optional-dependencies. Configured
         # extras and groups don't apply to them; groups are selected explicitly as with pip --group.
         pyproject_sources = [s for s in sources if s.pyproject_extras is not None]
