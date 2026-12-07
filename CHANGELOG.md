@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `--dockerfile-inputs` checks the direct dependencies in the copied `pyproject.toml` for `RUN pip install .` (with or without `--no-cache-dir`). The local project's own wheel and isolated build requirements aren't checked. (#975, thanks [@kunalkshah1](https://github.com/kunalkshah1))
 - `--dockerfile-inputs` reads `pip install` lines with the PyTorch index and supported options such as `--no-cache-dir` or `--progress-bar off`. The packages on those lines are still reported as `unknown`. (#962, thanks [@maoji-y](https://github.com/maoji-y))
 - `--explain --build-info --json` now gives each package `build_needs`: for each target that builds it from source, the needs its text `build needs` line names (`a Rust toolchain`, `CMake and a C/C++ compiler`, `a C/C++ compiler`, `a Fortran compiler`), such as `{"musl-armv7l": ["a C/C++ compiler", "a Fortran compiler"]}`, so a Fortran need found in the sdist's `meson.build` or `CMakeLists.txt` can be read without parsing the text; `null` when there's no source build or no answer (#963, thanks [@Iamgs05](https://github.com/Iamgs05))
 
