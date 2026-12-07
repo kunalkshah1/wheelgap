@@ -1185,7 +1185,7 @@ def test_dockerfile_requirements_reads(tmp_path, dockerfile, files, expected):
             "FROM python:3.13\nWORKDIR /app\nCOPY . .\nRUN pip install -r requirements.txt && pip download six\n",
             ":4: `pip download`: only `install` is read of pip's commands",
         ),
-        ("FROM python:3.13\nWORKDIR /app\nCOPY . .\nRUN pip install .\n", ":4: pip install \\.: a project folder"),
+        ("FROM python:3.13\nWORKDIR /app\nCOPY . .\nRUN pip install .\n", ":4: /app/pyproject.toml isn't copied"),
         ("FROM python:3.13\nWORKDIR /app\nCOPY . .\nRUN uv pip install -r requirements.txt\n", ":4: .*needs --system"),
         ("FROM python:3.13\nWORKDIR /app\nCOPY . .\nRUN pip install -r $REQS\n", ":4: .*\\$REQS isn't a value"),
         (
@@ -3408,6 +3408,126 @@ def test_dockerfile_inputs_uv_install_under_copy_dot(tmp_path):
 
 
 _KEPT_RUN = "FROM python:3.13\nWORKDIR /app\nCOPY base.txt app.txt ./\nRUN pip install -r base.txt\nRUN {} -r app.txt\n"
+
+
+_LOCAL_PROJECT = """\
+[project]
+name = "local-app"
+version = "0"
+dependencies = ["nowheels==0.9", "purewheel>=3", "six; python_version < '3.13'"]
+
+[project.optional-dependencies]
+dev = ["fastlib"]
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+"""
+_LOCAL_INSTALL = "FROM python:3.13-slim\nWORKDIR /app\nCOPY . .\n"
+
+
+@pytest.mark.parametrize("args", [".", "--no-cache-dir .", ". --no-cache-dir"])
+def test_cli_dockerfile_inputs_local_project_matches_direct_check(tmp_path, capsys, fake_pypi, args):
+    dockerfile = _context(tmp_path, _LOCAL_INSTALL + f"RUN pip install {args}\n", [])
+    project = tmp_path / "pyproject.toml"
+    project.write_text(_LOCAL_PROJECT, encoding="utf-8")
+    flags = ["-p", "3.13", "-t", "linux-x86_64", "--json", "--explain"]
+    direct_code = main([str(project), *flags])
+    direct = json.loads(capsys.readouterr().out)
+    assert direct_code == 1  # nowheels builds from source; the other requirements must still be checked
+    assert main(["--dockerfile", str(dockerfile), "--dockerfile-inputs", *flags]) == direct_code
+    capture = capsys.readouterr()
+    result = json.loads(capture.out)
+    assert result["packages"] == direct["packages"]
+    assert {package["name"] for package in result["packages"]} == {"nowheels", "purewheel"}
+    assert result["dockerfile_inputs"] == [
+        {"dockerfile": str(dockerfile), "line": 4, "file": "pyproject.toml", "constraints": [], "includes": []}
+    ]
+    [note] = result["dockerfile_notes"]
+    assert note["line"] == 4
+    assert note["kind"] == "local-project"
+    assert "own wheel and its isolated build requirements aren't checked" in note["message"]
+    assert "RUN pip install . reads " in capture.err
+
+
+@pytest.mark.parametrize(
+    ("filename", "contents", "error"),
+    [
+        (None, "", "/app/pyproject.toml isn't copied"),
+        ("setup.py", "from setuptools import setup\n", "setup.py or setup.cfg without pyproject.toml aren't read"),
+        ("pyproject.toml", '[project]\nname = "app"\ndynamic = ["dependencies"]\n', "dependencies is dynamic"),
+        ("pyproject.toml", '[tool.poetry.dependencies]\nsix = "*"\n', r"no \[project\] table.*Poetry"),
+        ("pyproject.toml", '[dependency-groups]\ndev = ["six"]\n', r"no \[project\] table"),
+        ("pyproject.toml", "[project\n", "invalid TOML"),
+    ],
+)
+def test_dockerfile_inputs_local_project_refuses_unreadable_metadata(tmp_path, filename, contents, error):
+    dockerfile = _context(tmp_path, _LOCAL_INSTALL + "RUN pip install .\n", [])
+    if filename is not None:
+        (tmp_path / filename).write_text(contents, encoding="utf-8")
+    with pytest.raises(DockerfileError, match=f":4: .*{error}"):
+        dockerfile_requirements(dockerfile)
+
+
+def test_cli_dockerfile_inputs_local_project_uses_later_copy_and_reports_kept_version(tmp_path, capsys, fake_pypi):
+    dockerfile = _context(
+        tmp_path,
+        _LOCAL_INSTALL + "RUN pip install -r requirements.txt\nCOPY replacement.toml ./pyproject.toml\n"
+        "RUN pip install .\n",
+        [],
+    )
+    (tmp_path / "requirements.txt").write_text("purewheel==3.1\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(_LOCAL_PROJECT, encoding="utf-8")
+    (tmp_path / "replacement.toml").write_text(
+        '[project]\nname = "local-app"\nversion = "0"\ndependencies = ["purewheel>=3"]\n', encoding="utf-8"
+    )
+    assert main(["--dockerfile", str(dockerfile), "--dockerfile-inputs", "-t", "linux-x86_64", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert [item["file"] for item in result["dockerfile_inputs"]] == ["requirements.txt", "replacement.toml"]
+    assert {package["name"] for package in result["packages"]} == {"purewheel"}
+    [kept] = [note for note in result["dockerfile_notes"] if note["kind"] == "kept-version"]
+    assert kept["line"] == 6
+    assert "already installed by line 4 (requirements.txt)" in kept["message"]
+
+
+@pytest.mark.parametrize(
+    "uv, setting",
+    [
+        ('[tool.uv]\nexclude-newer = "2024-06-01T00:00:00Z"\n', "exclude-newer"),
+        ('[tool.uv.sources]\npurewheel = { git = "https://example.com/purewheel.git" }\n', "[tool.uv.sources]"),
+        ("[tool.uv]\nno-binary = true\n", "no-binary"),
+        (
+            '[[tool.uv.index]]\nname = "mirror"\nurl = "https://mirror.example/simple"\ndefault = true\n',
+            "an index setting",
+        ),
+    ],
+)
+def test_dockerfile_inputs_local_project_refuses_uv_settings_pip_ignores(tmp_path, uv, setting):
+    # `wheelgap pyproject.toml` answers as uv would; `pip install .` ignores [tool.uv], so a uv setting that changes
+    # which release, which index or whether a wheel is used must not shape the rows for a pip install.
+    dockerfile = _context(tmp_path, _LOCAL_INSTALL + "RUN pip install .\n", [])
+    (tmp_path / "pyproject.toml").write_text(_LOCAL_PROJECT + "\n" + uv, encoding="utf-8")
+    with pytest.raises(
+        DockerfileError, match=r":4: pip install \.: pyproject\.toml has uv settings that pip ignores"
+    ) as e:
+        dockerfile_requirements(dockerfile)
+    assert setting in str(e.value)
+
+
+def test_dockerfile_inputs_local_project_refuses_an_earlier_change(tmp_path):
+    dockerfile = _context(
+        tmp_path, _LOCAL_INSTALL + "RUN sed -i s/purewheel/six/ pyproject.toml\nRUN pip install .\n", []
+    )
+    (tmp_path / "pyproject.toml").write_text(_LOCAL_PROJECT, encoding="utf-8")
+    with pytest.raises(DockerfileError, match=":5: pyproject.toml may have been changed by line 4"):
+        dockerfile_requirements(dockerfile)
+
+
+def test_dockerfile_inputs_local_project_refuses_deps(tmp_path):
+    dockerfile = _context(tmp_path, _LOCAL_INSTALL + "RUN pip install .\n", [])
+    (tmp_path / "pyproject.toml").write_text(_LOCAL_PROJECT, encoding="utf-8")
+    with pytest.raises(DockerfileError, match=":4: pip install .* checks only direct project dependencies"):
+        dockerfile_requirements(dockerfile, dependencies=True)
 
 
 def test_dockerfile_inputs_notes_a_version_pip_keeps(tmp_path):
@@ -5870,7 +5990,7 @@ def test_cli_dockerfile_inputs_warns_about_a_project_script_after_the_install(tm
         ),
         (_INSTALL + "RUN /venv/bin/python -m pip install -r requirements.txt\n", ":5: .*which Python /venv/bin/python"),
         (_INSTALL + "RUN apt-get update && pip install --pre numpy\n", ":5: pip install --pre: --dockerfile-inputs"),
-        (_INSTALL + "RUN pip install .\n", ":5: pip install \\."),
+        (_INSTALL + "RUN pip install .\n", ":5: /app/pyproject.toml isn't copied"),
         # An install that may not run, or may fail without failing the build.
         (
             "RUN pip install -r requirements.txt || true\n",
@@ -6596,7 +6716,9 @@ _ANOTHER_INDEX = (
     ("run", "error"),
     [
         # The project itself, a path, a file: named precisely, for a later version to read.
-        ("pip install .", ":4: pip install \\.: a project folder or a file is installed here"),
+        ("pip install --no-deps .", ":4: pip install \\.: a project folder or a file"),
+        ("pip install . six", ":4: pip install \\.: a project folder or a file"),
+        ("uv pip install --system .", ":4: uv pip install \\.: a project folder or a file"),
         ("pip install ./pkg", ":4: pip install \\./pkg: a project folder or a file"),
         ("pip install '.[mcp]'", ":4: pip install \\.\\[mcp\\]: a project folder or a file"),
         ("pip install /src[qdrant,local]", ":4: pip install /src\\[qdrant,local\\]: a project folder or a file"),

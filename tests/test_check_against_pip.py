@@ -740,7 +740,74 @@ def test_classify_uv_range_rejects_bad_plans(returncode, stdout, stderr):
         (0, "2.34.2", "2.32.5", "wheel", None, "disagree", 1),
         (0, "2.34.2", "2.34.2", "missing", None, "disagree", 1),
         (0, "2.34.2", None, "unknown", "offline", "error", 2),
-        (1, "0.20.1", None, "unknown", "Requires-Python: uv picks a different release", "expected refusal", 0),
+        (
+            1,
+            "0.20.1",
+            None,
+            "unknown",
+            "Requires-Python: uv may install sktime 0.20.1, whose Requires-Python leaves out 3.13; "
+            "pip would install 0.20.0",
+            "expected refusal",
+            0,
+        ),
+        (
+            1,
+            "0.20.1",
+            None,
+            "unknown",
+            "Requires-Python: pip and uv select 0.20.1, but uv admits additional files for Python 3.13",
+            "expected refusal",
+            0,
+        ),
+        (
+            1,
+            "0.20.1",
+            None,
+            "unknown",
+            "Requires-Python: uv may install Sktime 0.20.1, whose Requires-Python leaves out 3.13; "
+            "pip would install 0.20.0",
+            "expected refusal",
+            0,
+        ),
+        # A version that merely starts with uv's pick is still a different release.
+        (
+            1,
+            "0.20.1",
+            None,
+            "unknown",
+            "Requires-Python: uv may install sktime 0.20.10, whose Requires-Python leaves out 3.13; "
+            "pip would install 0.20.0",
+            "disagree",
+            1,
+        ),
+        (
+            1,
+            "0.20.1",
+            None,
+            "unknown",
+            "Requires-Python: pip and uv select 0.20.0, but uv admits additional files for Python 3.13",
+            "disagree",
+            1,
+        ),
+        (
+            1,
+            "0.20.1",
+            None,
+            "unknown",
+            "Requires-Python: uv may install sktime 0.20.0, whose Requires-Python leaves out 3.13; "
+            "pip would install 0.20.0",
+            "disagree",
+            1,
+        ),
+        (
+            1,
+            "0.20.1",
+            None,
+            "unknown",
+            "Requires-Python: uv picks a different release",
+            "disagree",
+            1,
+        ),
         (1, "0.20.1", None, "unknown", "connection timed out", "error", 2),
         (2, "4.2.30", None, "unknown", "specifier explicitly names a pre-release", "expected refusal", 0),
         (
@@ -751,6 +818,35 @@ def test_classify_uv_range_rejects_bad_plans(returncode, stdout, stderr):
             "the newest matching release has no file for this target",
             "expected refusal",
             0,
+        ),
+        # uv selected the same release: no older-release fallback occurred.
+        (
+            3,
+            "2.2.2",
+            "2.2.2",
+            "unknown",
+            "the newest matching release has no file for this target",
+            "disagree",
+            1,
+        ),
+        # uv selected a newer release than the one wheelgap checked.
+        (
+            3,
+            "2.3.0",
+            "2.2.2",
+            "unknown",
+            "the newest matching release has no file for this target",
+            "disagree",
+            1,
+        ),
+        (
+            3,
+            "2.2.2",
+            None,
+            "unknown",
+            "the newest matching release has no file for this target",
+            "disagree",
+            1,
         ),
     ],
 )
@@ -787,6 +883,114 @@ def test_check_uv_range(case_index, selected, version, status, reason, expected,
     out = io.StringIO()
     assert script.report_uv_ranges([row], out=out) == exit_code
     assert case.requirement in out.getvalue()
+
+
+UV_RANGE_NO_SOLUTION = (
+    "error: No solution found when resolving dependencies\n"
+    "  cause: Because fictional-pkg>=9,<10 has no wheels with a matching platform tag "
+    "(e.g., `manylinux_2_17_x86_64`) and you require fictional-pkg>=9,<10, "
+    "we can conclude that your requirements are unsatisfiable.\n"
+)
+
+
+def test_classify_uv_range_no_solution():
+    assert script.classify_uv_range("fictional-pkg>=9,<10", 1, "", UV_RANGE_NO_SOLUTION) is None
+
+
+@pytest.mark.parametrize(
+    ("status", "expected", "exit_code"),
+    [
+        ("missing", "match", 0),
+        ("wheel", "disagree", 1),
+        ("source", "disagree", 1),
+        ("unknown", "error", 2),
+    ],
+)
+def test_check_uv_range_no_solution(status, expected, exit_code, monkeypatch):
+    case = script.UvRange("fictional-pkg>=9,<10", "3.13", "linux-x86_64")
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd[0])
+
+        if cmd[0] == "uv":
+            return subprocess.CompletedProcess(cmd, 1, "", UV_RANGE_NO_SOLUTION)
+
+        assert cmd[:3] == [sys.executable, "-m", "wheelgap"]
+        row = {
+            "name": "fictional-pkg",
+            "version": None if status == "missing" else "9.2",
+            "results": {case.platform: status},
+            "error": None,
+        }
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"packages": [row]}), "")
+
+    monkeypatch.setattr(script.subprocess, "run", run)
+
+    result = script.check_uv_range(case)
+
+    assert calls == ["uv", sys.executable]
+    assert result["result"] == expected
+    assert result["uv_version"] is None
+    assert result["wheelgap_status"] == status
+    if status == "unknown":
+        assert result["reason"].startswith("uv found no solution; wheelgap: ")
+
+    out = io.StringIO()
+    assert script.report_uv_ranges([result], out=out) == exit_code
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr"),
+    [
+        (
+            2,
+            "",
+            "error: Request failed after 3 retries\n  cause: Connection reset by peer\n",
+        ),
+        (
+            1,
+            "",
+            "error: No solution found when resolving dependencies\n",
+        ),
+        (
+            1,
+            "",
+            "error: No solution found when resolving dependencies\n  cause: Connection reset by peer\n",
+        ),
+        (
+            1,
+            " + fictional-pkg==9.2\n",
+            UV_RANGE_NO_SOLUTION,
+        ),
+        # A 404 from the index is not a confirmed "no wheel".
+        (
+            1,
+            "",
+            "error: No solution found when resolving dependencies\n"
+            "  cause: Because fictional-pkg was not found in the package registry and you require "
+            "fictional-pkg>=9,<10, we can conclude that your requirements are unsatisfiable.\n",
+        ),
+    ],
+)
+def test_uv_range_failed_diagnostics_do_not_match_missing(returncode, stdout, stderr, monkeypatch):
+    case = script.UvRange("fictional-pkg>=9,<10", "3.13", "linux-x86_64")
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd[0])
+        assert cmd[0] == "uv", "wheelgap must not run after uv failure"
+        return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+
+    monkeypatch.setattr(script.subprocess, "run", run)
+
+    result = script.check_uv_range(case)
+
+    assert calls == ["uv"]
+    assert result["result"] == "error"
+    assert result["uv_version"] is None
+    assert result["wheelgap_status"] is None
+    assert script.report_uv_ranges([result], out=io.StringIO()) == 2
 
 
 @pytest.mark.parametrize(

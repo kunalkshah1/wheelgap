@@ -27,10 +27,12 @@ from .logsafe import redact
 from .sources import (
     _COMMENT_RE,
     Package,
+    Source,
     SourceError,
     _abbreviated_include,
     _join_continued_lines,
     _line_include,
+    load_file,
     parse_requirements,
     requirement_to_package,
     uv_lock_settings_above,
@@ -3090,6 +3092,7 @@ class InputsReport:
     # For names this run can't check: the original foreign-index line, by canonical name in each input.
     pytorch_named: dict[int, dict[str, int]] = field(default_factory=dict)
     pytorch_files: dict[Path, dict[str, int]] = field(default_factory=dict)
+    projects: set[Path] = field(default_factory=set)  # files read as metadata, not as -r files
 
     def passed(self, kind: str, number: int) -> None:
         lines = self.passed_over.setdefault(kind, [])
@@ -3124,6 +3127,7 @@ class _Install:
     upgrade: bool = False  # --upgrade/-U, which replaces a version already in the image
     env: str | None = None  # the venv it installs into (a `python -m venv` folder), or None for the image's Python
     scripts: int = 0  # how many commands that run the project's own scripts come before it (InputsReport.scripts)
+    project: bool = False  # pip installs the local project at .
     sync: bool = False  # `uv sync`, which installs the lock beside pyproject.toml in its working folder
     sync_no_dev: bool = False  # `uv sync --no-dev`
     no_python_downloads: bool = False  # `uv sync --no-python-downloads`, which stops uv fetching a Python a pin names
@@ -4422,6 +4426,8 @@ class _RunReader:
                 # A pip other than the newest may pick other files (older pips don't know newer manylinux tags).
                 return "warning", f"`{shown}`, which installs a pip version wheelgap doesn't answer for"
             return "installer-tools", " ".join(dict.fromkeys(tools))
+        if not uv and rest[1:] in (["."], ["--no-cache-dir", "."], [".", "--no-cache-dir"]):
+            return "install", _Install(False, [], [], False, [], None, None, project=True)
         files, constraints, prefer_binary, names, no_deps, upgrade = _pip_install_files(number, rest, uv, uv_system)
         return "install", _Install(
             uv,
@@ -4936,6 +4942,23 @@ def _satisfies(pin: str | None, spec: str | None) -> bool:
         return True
 
 
+def _uv_only_settings(source: Source) -> list[str]:
+    """The uv settings a pyproject.toml read applies that `pip install .` ignores: they'd change which release or
+    which index a row is answered for, or whether it may use a wheel."""
+    found = []
+    if source.exclude_newer is not None or source.exclude_newer_package or source.exclude_newer_unread:
+        found.append("exclude-newer")
+    rules = source.uv_rules
+    if rules is not None:
+        if rules.sources:
+            found.append("[tool.uv.sources]")
+        found.extend(rules.policy.settings_on())
+        index = rules.package_index
+        if index.default or index.no_index or index.extra:
+            found.append("an index setting")
+    return found
+
+
 def _dockerfile_requirements(
     text: str,
     context: Path,
@@ -5074,9 +5097,8 @@ def _dockerfile_requirements(
             includes[number, host] = nested
         return host
 
-    def copied_sync_file(name: str, install: _Install) -> Path:
-        """The file in the build context that `uv sync` reads as `name` in the folder it runs in, resolved as
-        `copied_requirements` resolves -r FILE."""
+    def copied_project_file(name: str, install: _Install) -> Path:
+        """The file in the build context that an install reads as name in the folder it runs in."""
         assert install.cwd is not None
         target = posixpath.normpath(posixpath.join(install.cwd, name))
         if mount := next((m for m in install.mounts if (target + "/").startswith(m.rstrip("/") + "/")), None):
@@ -5165,7 +5187,12 @@ def _dockerfile_requirements(
 
     installs_read: list[tuple[int, int]] = []  # (line, how many InputsReport.scripts come before it) per install read
 
-    def kept_versions(install: _Install, constraint_paths: tuple[Path, ...], hosts: tuple[Path, ...]) -> None:
+    def kept_versions(
+        install: _Install,
+        constraint_paths: tuple[Path, ...],
+        hosts: tuple[Path, ...],
+        project: tuple[Path, list[Package]] | None = None,
+    ) -> None:
         """Note each unpinned requirement of the install (in its -r files, or named on the line) that an earlier
         install in the same environment already put there. Without --upgrade, pip and uv keep an installed version
         that satisfies the requirement (pip 26.3 and uv 0.13: `Requirement already satisfied`), so the build may
@@ -5181,6 +5208,9 @@ def _dockerfile_requirements(
         # A name beside -r files also gets the -c lines inside them (sources.parse_named_requirements), which may pin
         # it: noted only on a line that names packages alone.
         own += [(requirement_to_package(name, ""), name, f"{tool} install {name}", not hosts) for name in install.names]
+        if project is not None:
+            host, packages = project
+            own += [(pkg, host.name, host.name, True) for pkg in packages]
         if not install.uv and any(_PIP_PYLOCK_NAME_RE.fullmatch(host.name) for host in hosts):
             # pip installs a lock's own versions over what is there (pip 26.3), and the lock isn't read here.
             for key in [key for key in earlier if key[0] == install.env]:
@@ -5303,8 +5333,8 @@ def _dockerfile_requirements(
         ):
             copy, why = refused
             raise DockerfileError(f"line {copy.line}: {why}")
-        uv_lock = copied_sync_file("uv.lock", install)
-        pyproject = copied_sync_file("pyproject.toml", install)
+        uv_lock = copied_project_file("uv.lock", install)
+        pyproject = copied_project_file("pyproject.toml", install)
         if uv_lock in found and not installed_by_uv[uv_lock]:
             raise DockerfileError(
                 f"line {number}: {uv_lock.name} is installed by pip on line {found[uv_lock]} and by `uv sync` "
@@ -5429,6 +5459,60 @@ def _dockerfile_requirements(
         if unread := next((copy for copy in copies if copy.error), None):
             raise DockerfileError(f"line {unread.line}: {unread.error}")
 
+    def read_project(install: _Install) -> None:
+        if install.cwd is None:
+            raise DockerfileError(install.cwd_error or f"line {number}: pip install . needs a known working folder")
+        if dependencies:
+            raise DockerfileError(f"line {number}: pip install . checks only direct project dependencies; drop --deps")
+        try:
+            host = copied_project_file("pyproject.toml", install)
+        except DockerfileError as e:
+            if "isn't copied from the build context" in str(e) and any(
+                name in ("setup.py", "setup.cfg") for name, _ in _names_in_folder(copies, dirs, install.cwd)
+            ):
+                raise DockerfileError(
+                    f"{e}; projects that use setup.py or setup.cfg without pyproject.toml aren't read"
+                ) from None
+            raise
+        if host in found and host not in report.projects:
+            raise DockerfileError(
+                f"line {number}: {host.name} was already read in another format on line {found[host]}"
+            )
+        try:
+            source = load_file(host, kind="pyproject")
+        except (SourceError, OSError, UnicodeError) as e:
+            error = str(e).removeprefix(f"{host}: ")
+            if error.startswith("no [project] table"):
+                error += "; Poetry metadata outside [project] isn't read"
+            raise DockerfileError(f"line {number}: pip install .: pyproject.toml: {error}") from None
+        if source.pyproject_groups_only:
+            raise DockerfileError(f"line {number}: pip install .: pyproject.toml has no [project] table")
+        if uv_only := _uv_only_settings(source):
+            # The pyproject reader answers as uv would (wheelgap pyproject.toml); pip ignores these settings, so the
+            # rows would show uv's answer for an install pip makes.
+            raise DockerfileError(
+                f"line {number}: pip install .: pyproject.toml has uv settings that pip ignores "
+                f"({', '.join(uv_only)}), so wheelgap can't answer as pip installs it"
+            )
+        report.projects.add(host)
+        report.notes.append(
+            (
+                number,
+                "local-project",
+                "pip install . reads the direct dependencies in pyproject.toml; "
+                "the project's own wheel and its isolated build requirements aren't checked",
+            ),
+        )
+        found.setdefault(host, number)
+        installed_by_uv[host] = False
+        used_constraints[host] = ()
+        used_line_files[host] = ()
+        if includes is not None:
+            includes[number, host] = ()
+        if previous := pytorch_installs.get(install.env):
+            report.pytorch_files.setdefault(host, {}).update(previous)
+        kept_versions(install, (), (), (host, source.packages))
+
     def read_install(install: _Install) -> None:
         if run_error:
             raise DockerfileError(run_error)
@@ -5543,6 +5627,11 @@ def _dockerfile_requirements(
                 f"line {number}: uv pip install isn't read with --deps: wheelgap follows dependencies as pip "
                 "resolves them, and uv can pick other versions"
             )
+        if install.project:
+            if unread := next((copy for copy in copies if copy.error), None):
+                raise DockerfileError(f"line {unread.line}: {unread.error}")
+            read_project(install)
+            return
         constraint_paths = tuple(copied_requirements(file, "-c", uv, install) for file in install.constraints)
         if constraint_paths and constraints is None:  # never read the requirements without their constraints
             raise DockerfileError(f"line {number}: pip install -c FILE isn't read here")
@@ -5562,6 +5651,10 @@ def _dockerfile_requirements(
                     "install the lock on a line of its own"
                 )
         for host in hosts:
+            if host in report.projects:
+                raise DockerfileError(
+                    f"line {number}: {host.name} was already read as project metadata on line {found[host]}"
+                )
             # Read as load_inputs will read it: with the line's -c files and its other -r files, and through every
             # include, so a requirement in an included file (or in a -r inside a constraints file) counts, and a
             # requirement that only a constraint pins with == counts as pinned.

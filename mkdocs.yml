@@ -93,6 +93,7 @@ nav:
   - Getting started: getting-started.md
   - Guides:
       - Failed building wheel on Alpine or ARM: failed-building-wheel.md
+      - pg_config executable not found: errors/pg-config-executable-not-found.md
       - Inputs: inputs.md
       - Targets: targets.md
       - Windows on ARM: windows-arm.md

@@ -110,6 +110,8 @@ with `-t linux-aarch64` (or `linux-x86_64`) before changing the image.
 
 ## Next
 
+- [pg_config executable not found](errors/pg-config-executable-not-found.md) for a
+  real Windows build failure and its wheel-first fixes.
 - [Inputs](inputs.md) for lockfiles and pinned requirements.
 - [Targets](targets.md) for platform names and wheel tags.
 - [Python 3.15 readiness](python-3-15-ready.md) for the new-Python version of this question.
