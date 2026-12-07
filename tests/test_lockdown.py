@@ -41,7 +41,7 @@ def _uv_project(tmp_path, *packages, members=None):
     if members:
         head += "[manifest]\nmembers = [" + ", ".join(f'"{m}"' for m in members) + "]\n\n"
     (tmp_path / "uv.lock").write_text(head + "".join(packages), encoding="utf-8")
-    (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\nversion = "0"\n', encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\nversion = "0"\n', encoding="utf-8", newline="\n")
     return str(tmp_path / "uv.lock")
 
 
